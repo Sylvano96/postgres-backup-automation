@@ -21,7 +21,10 @@ source "$CONFIG_FILE"
 
 # Fail fast on a broken config, before anything is written. No alert can be sent
 # yet (the log file may be unset): the healthcheck reports the missing run instead.
-for var in DB_HOST DB_PORT DB_NAME DB_USER BACKUP_DIR RETENTION_DAYS LOG_FILE GPG_RECIPIENTS GPG_SIGNING_KEY; do
+# HEALTHCHECK_URL is required: without it, a run that never starts (cron
+# stopped, server down, broken config) alerts nobody.
+for var in DB_HOST DB_PORT DB_NAME DB_USER BACKUP_DIR RETENTION_DAYS LOG_FILE \
+    GPG_RECIPIENTS GPG_SIGNING_KEY HEALTHCHECK_URL; do
   if [[ -z "${!var:-}" ]]; then
     echo "Missing $var in $CONFIG_FILE" >&2
     exit 1
@@ -29,7 +32,9 @@ for var in DB_HOST DB_PORT DB_NAME DB_USER BACKUP_DIR RETENTION_DAYS LOG_FILE GP
 done
 REMOTE_DEST="${REMOTE_DEST:-}"
 WEBHOOK_URL="${WEBHOOK_URL:-}"
-HEALTHCHECK_URL="${HEALTHCHECK_URL:-}"
+# A hung connection or lock wait would otherwise hold the lock until the next night.
+LOCK_WAIT_TIMEOUT="${LOCK_WAIT_TIMEOUT:-5min}"
+DUMP_TIMEOUT="${DUMP_TIMEOUT:-6h}"
 read -ra recipient_fprs <<< "$GPG_RECIPIENTS"
 
 DATE="$(date +%Y-%m-%d_%H-%M-%S)"
@@ -73,9 +78,7 @@ notify_failure() {
     curl_secret "$WEBHOOK_URL" -H "Content-Type: application/json" -d "$payload" \
       || log "ERROR" "Could not send webhook alert"
   fi
-  if [[ -n "$HEALTHCHECK_URL" ]]; then
-    curl_secret "$HEALTHCHECK_URL/fail" --data-raw "$message" || log "ERROR" "Could not reach healthcheck"
-  fi
+  curl_secret "$HEALTHCHECK_URL/fail" --data-raw "$message" || log "ERROR" "Could not reach healthcheck"
 }
 
 # An EXIT trap, not just ERR: errors raised by set -u do not trigger ERR.
@@ -149,16 +152,21 @@ if ! flock -n 9; then
 fi
 
 log "INFO" "Starting backup of '$DB_NAME'"
+# Lets the healthcheck measure the duration and flag runs that never finish.
+curl_secret "$HEALTHCHECK_URL/start" || log "ERROR" "Could not reach healthcheck"
 
 # -Fc: compressed, and restored with pg_restore, which unlike psql runs no
 # client-side commands. A failed or interrupted pg_dump fails the pipeline.
 # -w: never prompt for a password, read it from ~/.pgpass (cron has no terminal).
-pg_dump -Fc -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -w "$DB_NAME" \
+# --lock-wait-timeout: give up instead of queueing behind a migration, which
+# would block the application's queries behind the dump.
+timeout "$DUMP_TIMEOUT" pg_dump -Fc --lock-wait-timeout="$LOCK_WAIT_TIMEOUT" \
+    -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -w "$DB_NAME" \
   | encrypt_and_sign "$DB_FILE"
 
 # pg_dump does not include roles, needed to restore on a new server.
 # --no-role-passwords: password hashes are only readable by a superuser.
-pg_dumpall -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -l "$DB_NAME" -w \
+timeout "$DUMP_TIMEOUT" pg_dumpall -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -l "$DB_NAME" -w \
     --globals-only --no-role-passwords \
   | require_footer "-- PostgreSQL database cluster dump complete" \
   | gzip \
@@ -184,11 +192,14 @@ if [[ -n "$REMOTE_DEST" ]]; then
       pending+=("$(basename "$file")")
     fi
   done
-  # BatchMode fails fast instead of hanging on a password prompt under cron.
+  # BatchMode fails fast instead of hanging on a password prompt under cron;
+  # the other options and --timeout abort a stalled connection.
   if (( ${#pending[@]} == 0 )); then
     log "INFO" "Nothing to send"
   elif printf '%s\n' "${pending[@]}" \
-      | rsync -a --ignore-existing --files-from=- -e "ssh -o BatchMode=yes" "$BACKUP_DIR/" "$REMOTE_DEST"; then
+      | rsync -a --ignore-existing --timeout=300 --files-from=- \
+          -e "ssh -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=30 -o ServerAliveCountMax=4" \
+          "$BACKUP_DIR/" "$REMOTE_DEST"; then
     printf '%s\n' "${pending[@]}" >> "$SENT_LIST"
     log "INFO" "Copied ${#pending[@]} file(s) to $REMOTE_DEST"
   else
@@ -222,7 +233,5 @@ if (( offsite_failed )); then
   exit 1
 fi
 
-if [[ -n "$HEALTHCHECK_URL" ]]; then
-  curl_secret "$HEALTHCHECK_URL" || log "ERROR" "Could not reach healthcheck"
-fi
+curl_secret "$HEALTHCHECK_URL" || log "ERROR" "Could not reach healthcheck"
 log "INFO" "Backup completed"

@@ -25,5 +25,10 @@ REMOTE_DEST="backupstore@backup-host:"
 # Discord or Slack webhook. Empty to disable.
 WEBHOOK_URL=""
 
-# Dead man's switch (e.g. https://hc-ping.com/<uuid>): alerts if no run reports in.
-HEALTHCHECK_URL=""
+# Required. Dead man's switch (e.g. https://hc-ping.com/<uuid>): alerts when a
+# run fails, takes too long, or never reports in (cron stopped, server down).
+HEALTHCHECK_URL="https://hc-ping.com/CHANGE_ME"
+
+# Optional limits, so a hung run cannot hold the lock until the next night.
+# LOCK_WAIT_TIMEOUT="5min"   # pg_dump gives up instead of waiting for table locks
+# DUMP_TIMEOUT="6h"          # maximum duration of each dump
