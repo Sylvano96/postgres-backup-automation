@@ -11,8 +11,13 @@ BACKUP_DIR="/var/backups/postgres"
 RETENTION_DAYS=7
 LOG_FILE="/var/log/pgbackup/backup.log"
 
-# Public key that encrypts the backups. Its private key must not be on this server.
-GPG_RECIPIENT="backup-admin@example.com"
+# Fingerprints of the keys that can decrypt the backups, space separated.
+# Their private keys must not be on this server. Use at least two (admin + an
+# offline escrow key): losing the only private key makes every backup unreadable.
+GPG_RECIPIENTS="ADMIN_KEY_FINGERPRINT ESCROW_KEY_FINGERPRINT"
+
+# Fingerprint of this server's signing key, in the pgbackup keyring.
+GPG_SIGNING_KEY="SIGNING_KEY_FINGERPRINT"
 
 # rsync destination over SSH. Empty to disable.
 REMOTE_DEST="backupstore@backup-host:"

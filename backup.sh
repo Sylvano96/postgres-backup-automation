@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Back up a PostgreSQL database and its roles: encrypted dumps, off-site copy,
+# Back up a PostgreSQL database and its roles: encrypted and signed dumps, off-site copy,
 # local rotation. Reports every run to a monitoring endpoint and alerts on failure.
 #
 # Usage: backup.sh [config_file]   (default: /etc/pgbackup/backup.conf)
@@ -21,7 +21,7 @@ source "$CONFIG_FILE"
 
 # Fail fast on a broken config, before anything is written. No alert can be sent
 # yet (the log file may be unset): the healthcheck reports the missing run instead.
-for var in DB_HOST DB_PORT DB_NAME DB_USER BACKUP_DIR RETENTION_DAYS LOG_FILE GPG_RECIPIENT; do
+for var in DB_HOST DB_PORT DB_NAME DB_USER BACKUP_DIR RETENTION_DAYS LOG_FILE GPG_RECIPIENTS GPG_SIGNING_KEY; do
   if [[ -z "${!var:-}" ]]; then
     echo "Missing $var in $CONFIG_FILE" >&2
     exit 1
@@ -30,10 +30,11 @@ done
 REMOTE_DEST="${REMOTE_DEST:-}"
 WEBHOOK_URL="${WEBHOOK_URL:-}"
 HEALTHCHECK_URL="${HEALTHCHECK_URL:-}"
+read -ra recipient_fprs <<< "$GPG_RECIPIENTS"
 
 DATE="$(date +%Y-%m-%d_%H-%M-%S)"
 readonly DATE
-readonly DB_FILE="$BACKUP_DIR/${DB_NAME}_${DATE}.sql.gz.gpg"
+readonly DB_FILE="$BACKUP_DIR/${DB_NAME}_${DATE}.dump.gpg"
 readonly GLOBALS_FILE="$BACKUP_DIR/${DB_NAME}_${DATE}.globals.sql.gz.gpg"
 failed_line="unknown"
 failure_reason=""
@@ -78,7 +79,10 @@ on_exit() {
   # Clean up before alerting: on a full disk, removing the partial dump frees space.
   if (( ! dumps_verified )); then
     # A partial dump looks valid at a glance but cannot be restored.
-    rm -f "$DB_FILE" "$GLOBALS_FILE" "$DB_FILE.part" "$GLOBALS_FILE.part"
+    local file
+    for file in "$DB_FILE" "$GLOBALS_FILE"; do
+      rm -f "$file" "$file.sig" "$file.part" "$file.sig.part"
+    done
   fi
   notify_failure "${failure_reason:-line $failed_line (exit code $exit_code)}"
   if (( dumps_verified )); then
@@ -88,29 +92,41 @@ on_exit() {
 trap 'failed_line=$LINENO' ERR
 trap on_exit EXIT
 
-# Writes to a temporary name and renames only once verified: a crash mid-write
-# (SIGKILL, reboot) must not leave a truncated file that looks like a valid backup.
+# Encrypts stdin, signs the result, and renames both only once verified:
+# a crash mid-write (SIGKILL, reboot) must not leave a truncated file that
+# looks like a valid backup.
 # Arguments:
-#   $1: line the dump tool writes at the very end, its absence means the dump was cut short
-#   $2: output file
-#   $@: dump command
-dump_encrypted() {
-  local footer="$1" output="$2"
-  shift 2
-  # Encrypted with the admin's public key: this server can create backups but never read them.
-  # The footer must be among the last lines, a table row with the same text must not count.
-  "$@" \
-    | awk -v footer="$footer" '{ print } $0 == footer { found = NR } END { exit !(found && NR - found <= 5) }' \
-    | gzip \
-    | gpg --batch --yes --trust-model always --recipient "$GPG_RECIPIENT" \
-        --output "$output.part" --encrypt
+#   $1: output file
+encrypt_and_sign() {
+  local output="$1" fpr keyid packets
+  local -a recipients=()
+  for fpr in "${recipient_fprs[@]}"; do
+    recipients+=(--recipient "$fpr")
+  done
+  # Public keys only: this server can create backups but never read them.
+  gpg --batch --yes --trust-model always "${recipients[@]}" --output "$output.part" --encrypt
 
-  # Make sure the file is actually encrypted, not plaintext. gpg exits non-zero here
-  # because this server has no private key to decrypt with, which is expected.
-  local packets
+  # The file must be encrypted to each expected key: not plaintext, not a substituted key.
+  # gpg exits non-zero here because this server has no private key, which is expected.
   packets="$(gpg --batch --list-packets "$output.part" 2>/dev/null || true)"
-  grep -q "^:pubkey enc packet" <<< "$packets"
+  for fpr in "${recipient_fprs[@]}"; do
+    keyid="$(gpg --batch --with-colons --list-keys "$fpr" | awk -F: '$1 == "sub" && $12 ~ /e/ { print $5; exit }')"
+    grep -q "^:pubkey enc packet: .* keyid $keyid" <<< "$packets"
+  done
+
+  # Anyone can encrypt to a public key: the signature lets the storage server
+  # and the admin reject files this server did not produce.
+  gpg --batch --yes --local-user "$GPG_SIGNING_KEY" --output "$output.sig.part" --detach-sign "$output.part"
   mv "$output.part" "$output"
+  mv "$output.sig.part" "$output.sig"
+}
+
+# Passes stdin through and fails if the footer the dump tool writes at the
+# very end is missing, which means the dump was cut short.
+# Arguments:
+#   $1: footer line
+require_footer() {
+  awk -v footer="$1" '{ print } $0 == footer { found = NR } END { exit !(found && NR - found <= 5) }'
 }
 
 mkdir -p "$(dirname "$LOG_FILE")"
@@ -124,26 +140,31 @@ fi
 
 log "INFO" "Starting backup of '$DB_NAME'"
 
+# -Fc: compressed, and restored with pg_restore, which unlike psql runs no
+# client-side commands. A failed or interrupted pg_dump fails the pipeline.
 # -w: never prompt for a password, read it from ~/.pgpass (cron has no terminal).
-dump_encrypted "-- PostgreSQL database dump complete" "$DB_FILE" \
-  pg_dump -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -w "$DB_NAME"
+pg_dump -Fc -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -w "$DB_NAME" \
+  | encrypt_and_sign "$DB_FILE"
 
 # pg_dump does not include roles, needed to restore on a new server.
 # --no-role-passwords: password hashes are only readable by a superuser.
-dump_encrypted "-- PostgreSQL database cluster dump complete" "$GLOBALS_FILE" \
-  pg_dumpall -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -l "$DB_NAME" -w \
-    --globals-only --no-role-passwords
+pg_dumpall -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -l "$DB_NAME" -w \
+    --globals-only --no-role-passwords \
+  | require_footer "-- PostgreSQL database cluster dump complete" \
+  | gzip \
+  | encrypt_and_sign "$GLOBALS_FILE"
 
 dumps_verified=1
 log "INFO" "Backup verified: $DB_FILE ($(du -h "$DB_FILE" | cut -f1)) + roles"
 
 if [[ -n "$REMOTE_DEST" ]]; then
   # BatchMode fails fast instead of hanging on a password prompt under cron.
-  rsync -a --ignore-existing -e "ssh -o BatchMode=yes" "$DB_FILE" "$GLOBALS_FILE" "$REMOTE_DEST"
+  rsync -a --ignore-existing -e "ssh -o BatchMode=yes" \
+    "$DB_FILE" "$DB_FILE.sig" "$GLOBALS_FILE" "$GLOBALS_FILE.sig" "$REMOTE_DEST"
   log "INFO" "Copied to $REMOTE_DEST"
 fi
 
-deleted="$(find "$BACKUP_DIR" -name "${DB_NAME}_*.sql.gz.gpg" -mtime +"$RETENTION_DAYS" -print -delete | wc -l)"
+deleted="$(find "$BACKUP_DIR" -name "${DB_NAME}_*.gpg*" -mtime +"$RETENTION_DAYS" -print -delete | wc -l)"
 log "INFO" "Removed $deleted local file(s) older than $RETENTION_DAYS days"
 # Leftovers of runs killed before their EXIT trap could clean up.
 find "$BACKUP_DIR" -name "${DB_NAME}_*.part" -mmin +1440 -delete
