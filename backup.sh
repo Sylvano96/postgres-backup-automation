@@ -39,8 +39,12 @@ failed_line="unknown"
 failure_reason=""
 dumps_verified=0
 
+# Never fatal: a full disk must not prevent the alert from being sent.
 log() {
-  echo "[$(date '+%Y-%m-%d %H:%M:%S')] [$1] $2" | tee -a "$LOG_FILE"
+  local line
+  line="[$(date '+%Y-%m-%d %H:%M:%S')] [$1] $2"
+  echo "$line"
+  echo "$line" >> "$LOG_FILE" 2> /dev/null || true
 }
 
 # Arguments:
@@ -50,9 +54,10 @@ notify_failure() {
   message="Backup of '$DB_NAME' failed on $(hostname): $1"
   log "ERROR" "$message"
   if [[ -n "$WEBHOOK_URL" ]]; then
-    # jq escapes quotes and newlines, string interpolation would produce invalid JSON.
     local payload
-    payload="$(jq -n --arg msg "$message" '{content: $msg, text: $msg}')"
+    # jq escapes quotes and newlines, string interpolation would produce invalid JSON.
+    payload="$(jq -n --arg msg "$message" '{content: $msg, text: $msg}' 2> /dev/null)" \
+      || payload='{"content": "Backup failed, see the server logs", "text": "Backup failed, see the server logs"}'
     curl -fsS -m 10 --retry 3 -H "Content-Type: application/json" \
       -d "$payload" "$WEBHOOK_URL" > /dev/null || log "ERROR" "Could not send webhook alert"
   fi
@@ -68,13 +73,16 @@ on_exit() {
   if (( exit_code == 0 )); then
     return
   fi
-  notify_failure "${failure_reason:-line $failed_line (exit code $exit_code)}"
-  if (( dumps_verified )); then
-    # A later step failed (e.g. rsync): the local backup is valid, keep it.
-    log "INFO" "Local backup kept: $DB_FILE"
-  else
+  # Every remaining step must run, even if one of them fails.
+  set +e
+  # Clean up before alerting: on a full disk, removing the partial dump frees space.
+  if (( ! dumps_verified )); then
     # A partial dump looks valid at a glance but cannot be restored.
     rm -f "$DB_FILE" "$GLOBALS_FILE"
+  fi
+  notify_failure "${failure_reason:-line $failed_line (exit code $exit_code)}"
+  if (( dumps_verified )); then
+    log "INFO" "Local backup kept: $DB_FILE"
   fi
 }
 trap 'failed_line=$LINENO' ERR
