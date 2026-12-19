@@ -78,7 +78,7 @@ on_exit() {
   # Clean up before alerting: on a full disk, removing the partial dump frees space.
   if (( ! dumps_verified )); then
     # A partial dump looks valid at a glance but cannot be restored.
-    rm -f "$DB_FILE" "$GLOBALS_FILE"
+    rm -f "$DB_FILE" "$GLOBALS_FILE" "$DB_FILE.part" "$GLOBALS_FILE.part"
   fi
   notify_failure "${failure_reason:-line $failed_line (exit code $exit_code)}"
   if (( dumps_verified )); then
@@ -88,25 +88,29 @@ on_exit() {
 trap 'failed_line=$LINENO' ERR
 trap on_exit EXIT
 
+# Writes to a temporary name and renames only once verified: a crash mid-write
+# (SIGKILL, reboot) must not leave a truncated file that looks like a valid backup.
 # Arguments:
-#   $1: line the dump tool writes last, its absence means the dump was cut short
+#   $1: line the dump tool writes at the very end, its absence means the dump was cut short
 #   $2: output file
 #   $@: dump command
 dump_encrypted() {
   local footer="$1" output="$2"
   shift 2
   # Encrypted with the admin's public key: this server can create backups but never read them.
+  # The footer must be among the last lines, a table row with the same text must not count.
   "$@" \
-    | awk -v footer="$footer" '{ print } $0 == footer { complete = 1 } END { exit !complete }' \
+    | awk -v footer="$footer" '{ print } $0 == footer { found = NR } END { exit !(found && NR - found <= 5) }' \
     | gzip \
     | gpg --batch --yes --trust-model always --recipient "$GPG_RECIPIENT" \
-        --output "$output" --encrypt
+        --output "$output.part" --encrypt
 
   # Make sure the file is actually encrypted, not plaintext. gpg exits non-zero here
   # because this server has no private key to decrypt with, which is expected.
   local packets
-  packets="$(gpg --batch --list-packets "$output" 2>/dev/null || true)"
+  packets="$(gpg --batch --list-packets "$output.part" 2>/dev/null || true)"
   grep -q "^:pubkey enc packet" <<< "$packets"
+  mv "$output.part" "$output"
 }
 
 mkdir -p "$(dirname "$LOG_FILE")"
@@ -141,6 +145,8 @@ fi
 
 deleted="$(find "$BACKUP_DIR" -name "${DB_NAME}_*.sql.gz.gpg" -mtime +"$RETENTION_DAYS" -print -delete | wc -l)"
 log "INFO" "Removed $deleted local file(s) older than $RETENTION_DAYS days"
+# Leftovers of runs killed before their EXIT trap could clean up.
+find "$BACKUP_DIR" -name "${DB_NAME}_*.part" -mmin +1440 -delete
 
 if [[ -n "$HEALTHCHECK_URL" ]]; then
   curl -fsS -m 10 --retry 3 "$HEALTHCHECK_URL" > /dev/null || log "ERROR" "Could not reach healthcheck"
