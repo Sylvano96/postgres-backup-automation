@@ -1,0 +1,24 @@
+# Copy to /etc/pgbackup/backup.conf (owner root, group pgbackup, mode 640).
+# Never commit the real file: it holds the webhook and healthcheck URLs.
+
+DB_HOST="localhost"
+DB_PORT="5432"
+DB_NAME="boutique"
+DB_USER="backup_ro"
+# The password is read from the backup user's ~/.pgpass.
+
+BACKUP_DIR="/var/backups/postgres"
+RETENTION_DAYS=7
+LOG_FILE="/var/log/pgbackup/backup.log"
+
+# Public key that encrypts the backups. Its private key must not be on this server.
+GPG_RECIPIENT="backup-admin@example.com"
+
+# rsync destination over SSH. Empty to disable.
+REMOTE_DEST="backupstore@backup-host:"
+
+# Discord or Slack webhook. Empty to disable.
+WEBHOOK_URL=""
+
+# Dead man's switch (e.g. https://hc-ping.com/<uuid>): alerts if no run reports in.
+HEALTHCHECK_URL=""

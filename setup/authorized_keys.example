@@ -1,0 +1,4 @@
+# On the storage server, in ~backupstore/.ssh/authorized_keys.
+# rrsync -wo: upload only, no download. -no-del: rsync cannot delete files.
+# restrict: no shell, no port forwarding, no agent forwarding.
+command="rrsync -wo -no-del /srv/backups/boutique",restrict ssh-ed25519 AAAA... pgbackup@prod

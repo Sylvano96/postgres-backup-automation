@@ -1,0 +1,6 @@
+backup.conf
+*.gpg
+*.sql
+*.sql.gz
+*.log
+!setup/*.sql
