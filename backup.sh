@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 #
-# Back up a PostgreSQL database: encrypted dump, off-site copy, local rotation.
-# Reports every run to a monitoring endpoint and alerts on failure.
+# Back up a PostgreSQL database and its roles: encrypted dumps, off-site copy,
+# local rotation. Reports every run to a monitoring endpoint and alerts on failure.
 #
 # Usage: backup.sh [config_file]   (default: /etc/pgbackup/backup.conf)
 
-set -euo pipefail
+# -E: functions inherit the ERR trap, so failures inside them report their line.
+set -Eeuo pipefail
 # Backups contain customer data: files must be readable by their owner only.
 umask 077
 
@@ -30,9 +31,13 @@ REMOTE_DEST="${REMOTE_DEST:-}"
 WEBHOOK_URL="${WEBHOOK_URL:-}"
 HEALTHCHECK_URL="${HEALTHCHECK_URL:-}"
 
-readonly DATE="$(date +%Y-%m-%d_%H-%M-%S)"
-readonly BACKUP_FILE="$BACKUP_DIR/${DB_NAME}_${DATE}.sql.gz.gpg"
+DATE="$(date +%Y-%m-%d_%H-%M-%S)"
+readonly DATE
+readonly DB_FILE="$BACKUP_DIR/${DB_NAME}_${DATE}.sql.gz.gpg"
+readonly GLOBALS_FILE="$BACKUP_DIR/${DB_NAME}_${DATE}.globals.sql.gz.gpg"
 failed_line="unknown"
+failure_reason=""
+dumps_verified=0
 
 log() {
   echo "[$(date '+%Y-%m-%d %H:%M:%S')] [$1] $2" | tee -a "$LOG_FILE"
@@ -41,7 +46,8 @@ log() {
 # Arguments:
 #   $1: failure reason
 notify_failure() {
-  local message="Backup of '$DB_NAME' failed on $(hostname): $1"
+  local message
+  message="Backup of '$DB_NAME' failed on $(hostname): $1"
   log "ERROR" "$message"
   if [[ -n "$WEBHOOK_URL" ]]; then
     # jq escapes quotes and newlines, string interpolation would produce invalid JSON.
@@ -59,40 +65,74 @@ notify_failure() {
 # An EXIT trap, not just ERR: errors raised by set -u do not trigger ERR.
 on_exit() {
   local exit_code=$?
-  if (( exit_code != 0 )); then
-    notify_failure "line $failed_line (exit code $exit_code)"
+  if (( exit_code == 0 )); then
+    return
+  fi
+  notify_failure "${failure_reason:-line $failed_line (exit code $exit_code)}"
+  if (( dumps_verified )); then
+    # A later step failed (e.g. rsync): the local backup is valid, keep it.
+    log "INFO" "Local backup kept: $DB_FILE"
+  else
     # A partial dump looks valid at a glance but cannot be restored.
-    rm -f "$BACKUP_FILE"
+    rm -f "$DB_FILE" "$GLOBALS_FILE"
   fi
 }
 trap 'failed_line=$LINENO' ERR
 trap on_exit EXIT
 
+# Arguments:
+#   $1: line the dump tool writes last, its absence means the dump was cut short
+#   $2: output file
+#   $@: dump command
+dump_encrypted() {
+  local footer="$1" output="$2"
+  shift 2
+  # Encrypted with the admin's public key: this server can create backups but never read them.
+  "$@" \
+    | awk -v footer="$footer" '{ print } $0 == footer { complete = 1 } END { exit !complete }' \
+    | gzip \
+    | gpg --batch --yes --trust-model always --recipient "$GPG_RECIPIENT" \
+        --output "$output" --encrypt
+
+  # Make sure the file is actually encrypted, not plaintext. gpg exits non-zero here
+  # because this server has no private key to decrypt with, which is expected.
+  local packets
+  packets="$(gpg --batch --list-packets "$output" 2>/dev/null || true)"
+  grep -q "^:pubkey enc packet" <<< "$packets"
+}
+
+mkdir -p "$(dirname "$LOG_FILE")"
+# Two overlapping runs would compete for disk and I/O; a still-running backup
+# at the next schedule also means something is stuck.
+exec 9> "$BACKUP_DIR/.backup.lock"
+if ! flock -n 9; then
+  failure_reason="previous backup still running"
+  exit 1
+fi
+
 log "INFO" "Starting backup of '$DB_NAME'"
 
-# Encrypted with the admin's public key: this server can create backups but never read them.
 # -w: never prompt for a password, read it from ~/.pgpass (cron has no terminal).
-# awk fails the pipeline if the footer pg_dump writes last is missing (truncated dump).
-pg_dump -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -w "$DB_NAME" \
-  | awk '{ print } /^-- PostgreSQL database dump complete$/ { complete = 1 } END { exit !complete }' \
-  | gzip \
-  | gpg --batch --yes --trust-model always --recipient "$GPG_RECIPIENT" \
-      --output "$BACKUP_FILE" --encrypt
+dump_encrypted "-- PostgreSQL database dump complete" "$DB_FILE" \
+  pg_dump -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -w "$DB_NAME"
 
-# Make sure the file is actually encrypted, not plaintext. gpg exits non-zero here
-# because this server has no private key to decrypt with, which is expected.
-packets="$(gpg --batch --list-packets "$BACKUP_FILE" 2>/dev/null || true)"
-grep -q "^:pubkey enc packet" <<< "$packets"
-log "INFO" "Backup verified: $BACKUP_FILE ($(du -h "$BACKUP_FILE" | cut -f1))"
+# pg_dump does not include roles, needed to restore on a new server.
+# --no-role-passwords: password hashes are only readable by a superuser.
+dump_encrypted "-- PostgreSQL database cluster dump complete" "$GLOBALS_FILE" \
+  pg_dumpall -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -l "$DB_NAME" -w \
+    --globals-only --no-role-passwords
+
+dumps_verified=1
+log "INFO" "Backup verified: $DB_FILE ($(du -h "$DB_FILE" | cut -f1)) + roles"
 
 if [[ -n "$REMOTE_DEST" ]]; then
   # BatchMode fails fast instead of hanging on a password prompt under cron.
-  rsync -a --ignore-existing -e "ssh -o BatchMode=yes" "$BACKUP_FILE" "$REMOTE_DEST"
+  rsync -a --ignore-existing -e "ssh -o BatchMode=yes" "$DB_FILE" "$GLOBALS_FILE" "$REMOTE_DEST"
   log "INFO" "Copied to $REMOTE_DEST"
 fi
 
 deleted="$(find "$BACKUP_DIR" -name "${DB_NAME}_*.sql.gz.gpg" -mtime +"$RETENTION_DAYS" -print -delete | wc -l)"
-log "INFO" "Removed $deleted local backup(s) older than $RETENTION_DAYS days"
+log "INFO" "Removed $deleted local file(s) older than $RETENTION_DAYS days"
 
 if [[ -n "$HEALTHCHECK_URL" ]]; then
   curl -fsS -m 10 --retry 3 "$HEALTHCHECK_URL" > /dev/null || log "ERROR" "Could not reach healthcheck"

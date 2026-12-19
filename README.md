@@ -1,18 +1,21 @@
 # PostgreSQL automated backup
 
-Bash script that backs up a PostgreSQL database every night: encrypted dump,
-off-site copy, retention on both servers, alerts on failure and a dead man's switch.
+Bash script that backs up a PostgreSQL database and its roles every night: encrypted
+dumps, off-site copy, retention on both servers, alerts on failure and a dead man's switch.
 
 ## How it works
 
 ```
 cron 02:00 (user pgbackup)
   └─> backup.sh
-        1. pg_dump | awk | gzip | gpg  → encrypted dump, fails if truncated
+        0. flock                       → refuses to run if the previous backup is still running
+        1. pg_dump | awk | gzip | gpg  → encrypted database dump, fails if truncated
+           pg_dumpall --globals-only   → encrypted roles dump (pg_dump does not include them)
         2. rsync over SSH              → write-only copy on the storage server
         3. find -mtime -delete         → local retention (7 days)
         4. curl healthcheck            → "I ran" signal; silence triggers an alert
-        on any failure                 → Discord/Slack alert, partial file removed
+        on any failure                 → Discord/Slack alert; partial dumps removed,
+                                         verified dumps kept if a later step fails
 
 cron 04:30 on the storage server (user backupstore)
   └─> remote/rotate.sh                 → remote retention (30 days)
@@ -45,6 +48,12 @@ same name. For full ransomware protection, use immutable storage (e.g. S3 Object
 | `setup/demo_db.sql` | Demo data for testing |
 
 ## Setup
+
+Requirements on the production server:
+
+```bash
+apt install postgresql-client gnupg gzip jq curl rsync openssh-client util-linux
+```
 
 On the admin workstation, create the encryption key pair and keep the private key there:
 
@@ -81,6 +90,10 @@ On the storage server, restrict the key as in `setup/authorized_keys.example` an
 On the admin workstation, which holds the private key:
 
 ```bash
+# On a new server, recreate the roles first. Passwords are not included
+# (only a superuser can read them): set them again with ALTER ROLE ... PASSWORD.
+gpg --decrypt boutique_DATE.globals.sql.gz.gpg | gunzip | psql -d postgres
+
 createdb boutique_restore
 gpg --decrypt boutique_DATE.sql.gz.gpg | gunzip | psql -d boutique_restore
 ```
@@ -89,12 +102,19 @@ Test a restore regularly: a backup that has never been restored is not a backup.
 
 ## Tested
 
+ShellCheck reports no warnings. Manual test run on a single machine (storage server
+simulated over SSH to localhost, webhook and healthcheck simulated by a local endpoint):
+
 - Backup, encryption, off-site copy and restore from the remote copy: data identical
+- Roles dump contains the database roles
 - Another local user cannot read the dumps; the production server cannot decrypt them
 - The `backup_ro` role cannot `DELETE`, `DROP TABLE` or `DROP DATABASE`
 - The storage key cannot download, delete or open a shell
-- Local (7 days) and remote (30 days) rotation
-- Failures (database down, storage unreachable, quotes in the message): alert sent with valid JSON, healthcheck failure reported, no partial file left
+- Local (7 days) and remote (30 days) rotation; `rotate.sh` rejects invalid arguments
+- Database down: alert sent with valid JSON, healthcheck failure reported, no partial file left
+- Storage server unreachable: alert sent, verified local backup kept
+- Overlapping run: refused with an alert
+- Quotes in the alert message: valid JSON
 - Missing config variable: clear error, nothing written
 - Run as root: refused
 - Scheduled run through cron as `pgbackup`
