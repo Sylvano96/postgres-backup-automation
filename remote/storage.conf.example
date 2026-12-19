@@ -1,0 +1,18 @@
+# Configuration for storage.sh, in /etc/pgbackup/storage.conf on the storage server.
+
+# The only directory the production key can write to (see setup/authorized_keys.example).
+INCOMING_DIR="/srv/backups/incoming"
+# Out of the production key's reach.
+ARCHIVE_DIR="/srv/backups/boutique"
+
+# Fingerprint of the production server's signing key, imported in this user's keyring.
+SIGNING_KEY="SIGNING_KEY_FINGERPRINT"
+
+RETENTION_DAYS=30
+# Always kept, whatever their age.
+KEEP_LAST=7
+# Alert if the newest archived backup is older than this.
+MAX_AGE_HOURS=26
+
+# Dead man's switch for this server, separate from the production one. Empty to disable.
+HEALTHCHECK_URL=""
