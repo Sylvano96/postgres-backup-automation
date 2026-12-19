@@ -157,17 +157,60 @@ pg_dumpall -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -l "$DB_NAME" -w \
 dumps_verified=1
 log "INFO" "Backup verified: $DB_FILE ($(du -h "$DB_FILE" | cut -f1)) + roles"
 
+# Names of the files the storage server already received.
+readonly SENT_LIST="$BACKUP_DIR/.sent"
+touch "$SENT_LIST"
+
+is_sent() {
+  [[ -z "$REMOTE_DEST" ]] || grep -qxF "$1" "$SENT_LIST"
+}
+
+offsite_failed=0
 if [[ -n "$REMOTE_DEST" ]]; then
+  # Includes the backups of earlier nights the storage server could not receive.
+  pending=()
+  for file in "$BACKUP_DIR/${DB_NAME}_"*.gpg "$BACKUP_DIR/${DB_NAME}_"*.gpg.sig; do
+    if [[ -f "$file" ]] && ! is_sent "$(basename "$file")"; then
+      pending+=("$(basename "$file")")
+    fi
+  done
   # BatchMode fails fast instead of hanging on a password prompt under cron.
-  rsync -a --ignore-existing -e "ssh -o BatchMode=yes" \
-    "$DB_FILE" "$DB_FILE.sig" "$GLOBALS_FILE" "$GLOBALS_FILE.sig" "$REMOTE_DEST"
-  log "INFO" "Copied to $REMOTE_DEST"
+  if (( ${#pending[@]} == 0 )); then
+    log "INFO" "Nothing to send"
+  elif printf '%s\n' "${pending[@]}" \
+      | rsync -a --ignore-existing --files-from=- -e "ssh -o BatchMode=yes" "$BACKUP_DIR/" "$REMOTE_DEST"; then
+    printf '%s\n' "${pending[@]}" >> "$SENT_LIST"
+    log "INFO" "Copied ${#pending[@]} file(s) to $REMOTE_DEST"
+  else
+    # Keep going: local rotation must still run, or a long outage fills the disk.
+    offsite_failed=1
+    failure_reason="off-site copy failed, ${#pending[@]} file(s) waiting to be sent"
+  fi
 fi
 
-deleted="$(find "$BACKUP_DIR" -name "${DB_NAME}_*.gpg*" -mtime +"$RETENTION_DAYS" -print -delete | wc -l)"
+# Only files the storage server received can be deleted: otherwise an outage
+# longer than the retention period would lose the backups it missed.
+deleted=0
+while IFS= read -r -d '' file; do
+  if is_sent "$(basename "$file")"; then
+    rm -f "$file"
+    deleted=$(( deleted + 1 ))
+  fi
+done < <(find "$BACKUP_DIR" -maxdepth 1 -name "${DB_NAME}_*.gpg*" ! -name '*.part' -mtime +"$RETENTION_DAYS" -print0)
 log "INFO" "Removed $deleted local file(s) older than $RETENTION_DAYS days"
 # Leftovers of runs killed before their EXIT trap could clean up.
-find "$BACKUP_DIR" -name "${DB_NAME}_*.part" -mmin +1440 -delete
+find "$BACKUP_DIR" -maxdepth 1 -name "${DB_NAME}_*.part" -mmin +1440 -delete
+# Forget files that no longer exist, so the list does not grow forever.
+if [[ -n "$REMOTE_DEST" ]]; then
+  while IFS= read -r name; do
+    [[ ! -e "$BACKUP_DIR/$name" ]] || echo "$name"
+  done < "$SENT_LIST" > "$SENT_LIST.new"
+  mv "$SENT_LIST.new" "$SENT_LIST"
+fi
+
+if (( offsite_failed )); then
+  exit 1
+fi
 
 if [[ -n "$HEALTHCHECK_URL" ]]; then
   curl -fsS -m 10 --retry 3 "$HEALTHCHECK_URL" > /dev/null || log "ERROR" "Could not reach healthcheck"
