@@ -48,6 +48,17 @@ log() {
   echo "$line" >> "$LOG_FILE" 2> /dev/null || true
 }
 
+# The URL goes through stdin: command-line arguments are visible to every
+# local user in the process list, and these URLs work as secrets.
+# Arguments:
+#   $1: URL
+#   $@: extra curl options
+curl_secret() {
+  local url="$1"
+  shift
+  curl -fsS -m 10 --retry 3 "$@" -K - <<< "url = \"$url\"" > /dev/null
+}
+
 # Arguments:
 #   $1: failure reason
 notify_failure() {
@@ -59,12 +70,11 @@ notify_failure() {
     # jq escapes quotes and newlines, string interpolation would produce invalid JSON.
     payload="$(jq -n --arg msg "$message" '{content: $msg, text: $msg}' 2> /dev/null)" \
       || payload='{"content": "Backup failed, see the server logs", "text": "Backup failed, see the server logs"}'
-    curl -fsS -m 10 --retry 3 -H "Content-Type: application/json" \
-      -d "$payload" "$WEBHOOK_URL" > /dev/null || log "ERROR" "Could not send webhook alert"
+    curl_secret "$WEBHOOK_URL" -H "Content-Type: application/json" -d "$payload" \
+      || log "ERROR" "Could not send webhook alert"
   fi
   if [[ -n "$HEALTHCHECK_URL" ]]; then
-    curl -fsS -m 10 --retry 3 --data-raw "$message" "$HEALTHCHECK_URL/fail" > /dev/null \
-      || log "ERROR" "Could not reach healthcheck"
+    curl_secret "$HEALTHCHECK_URL/fail" --data-raw "$message" || log "ERROR" "Could not reach healthcheck"
   fi
 }
 
@@ -213,6 +223,6 @@ if (( offsite_failed )); then
 fi
 
 if [[ -n "$HEALTHCHECK_URL" ]]; then
-  curl -fsS -m 10 --retry 3 "$HEALTHCHECK_URL" > /dev/null || log "ERROR" "Could not reach healthcheck"
+  curl_secret "$HEALTHCHECK_URL" || log "ERROR" "Could not reach healthcheck"
 fi
 log "INFO" "Backup completed"
