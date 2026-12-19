@@ -32,6 +32,10 @@ for var in DB_HOST DB_PORT DB_NAME DB_USER BACKUP_DIR RETENTION_DAYS LOG_FILE \
 done
 REMOTE_DEST="${REMOTE_DEST:-}"
 WEBHOOK_URL="${WEBHOOK_URL:-}"
+if [[ ! "$RETENTION_DAYS" =~ ^[0-9]+$ ]]; then
+  echo "RETENTION_DAYS must be a number of days: $RETENTION_DAYS" >&2
+  exit 1
+fi
 # A hung connection or lock wait would otherwise hold the lock until the next night.
 LOCK_WAIT_TIMEOUT="${LOCK_WAIT_TIMEOUT:-5min}"
 DUMP_TIMEOUT="${DUMP_TIMEOUT:-6h}"
@@ -41,6 +45,9 @@ DATE="$(date +%Y-%m-%d_%H-%M-%S)"
 readonly DATE
 readonly DB_FILE="$BACKUP_DIR/${DB_NAME}_${DATE}.dump.gpg"
 readonly GLOBALS_FILE="$BACKUP_DIR/${DB_NAME}_${DATE}.globals.sql.gz.gpg"
+# Includes the date, so a database named "shop" never matches "shop_archive" files
+# when several configurations share BACKUP_DIR.
+readonly FILE_GLOB="${DB_NAME}_[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_*"
 failed_line="unknown"
 failure_reason=""
 dumps_verified=0
@@ -187,11 +194,11 @@ offsite_failed=0
 if [[ -n "$REMOTE_DEST" ]]; then
   # Includes the backups of earlier nights the storage server could not receive.
   pending=()
-  for file in "$BACKUP_DIR/${DB_NAME}_"*.gpg "$BACKUP_DIR/${DB_NAME}_"*.gpg.sig; do
-    if [[ -f "$file" ]] && ! is_sent "$(basename "$file")"; then
+  while IFS= read -r -d '' file; do
+    if ! is_sent "$(basename "$file")"; then
       pending+=("$(basename "$file")")
     fi
-  done
+  done < <(find "$BACKUP_DIR" -maxdepth 1 -type f \( -name "$FILE_GLOB.gpg" -o -name "$FILE_GLOB.gpg.sig" \) -print0)
   # BatchMode fails fast instead of hanging on a password prompt under cron;
   # the other options and --timeout abort a stalled connection.
   if (( ${#pending[@]} == 0 )); then
@@ -217,10 +224,11 @@ while IFS= read -r -d '' file; do
     rm -f "$file"
     deleted=$(( deleted + 1 ))
   fi
-done < <(find "$BACKUP_DIR" -maxdepth 1 -name "${DB_NAME}_*.gpg*" ! -name '*.part' -mtime +"$RETENTION_DAYS" -print0)
+done < <(find "$BACKUP_DIR" -maxdepth 1 -type f \( -name "$FILE_GLOB.gpg" -o -name "$FILE_GLOB.gpg.sig" \) \
+  -mtime +"$RETENTION_DAYS" -print0)
 log "INFO" "Removed $deleted local file(s) older than $RETENTION_DAYS days"
 # Leftovers of runs killed before their EXIT trap could clean up.
-find "$BACKUP_DIR" -maxdepth 1 -name "${DB_NAME}_*.part" -mmin +1440 -delete
+find "$BACKUP_DIR" -maxdepth 1 -type f -name "$FILE_GLOB.part" -mmin +1440 -delete
 # Forget files that no longer exist, so the list does not grow forever.
 if [[ -n "$REMOTE_DEST" ]]; then
   while IFS= read -r name; do
