@@ -214,6 +214,3 @@ endpoint. It covers:
 - Invalid configuration (missing healthcheck, non-numeric retention) is refused
 - Local rotation leaves other databases' files alone; with no new backups for 40 days, the
   storage server keeps the 7 newest and alerts
-
-Not tested: a real second server, a real Discord or healthchecks.io endpoint, large
-databases, and the 30-second SSH connection timeout (the test network fails immediately).
