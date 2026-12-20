@@ -65,7 +65,7 @@ Admin workstation                                            admin/restore.sh
 | `setup/create_role.sql` | Run once on the database |
 | `setup/authorized_keys.example` | Storage server, `~backupstore/.ssh/authorized_keys` |
 | `setup/logrotate.conf` | Both servers, `/etc/logrotate.d/pgbackup` |
-| `setup/demo_db.sql` | Demo data for testing |
+| `setup/demo_db.sql` | Demo database |
 
 ## Setup
 
@@ -136,7 +136,7 @@ ssh-keygen -lf backup-host.key
 sudo -u pgbackup tee -a /var/lib/pgbackup/.ssh/known_hosts < backup-host.key
 ```
 
-Test, then schedule. Normal output already goes to `LOG_FILE`; cron mails error output,
+Run it once by hand, then schedule it. Normal output already goes to `LOG_FILE`; cron mails error output,
 which catches errors raised before the script can send an alert (needs a mail server):
 
 ```bash
@@ -197,20 +197,3 @@ admin/restore.sh <signing fingerprint> boutique_DATE.dump.gpg restore_test
 psql -d restore_test -c "SELECT count(*) FROM clients"
 dropdb restore_test
 ```
-
-## Tested
-
-ShellCheck reports no warnings. A 34-case test run passed on a single machine: the storage
-server was simulated over SSH to localhost, and the webhook and healthchecks by a local HTTP
-endpoint. It covers:
-
-- Backup, signing, archiving on the storage server, and restore with `restore.sh`
-- The escrow key decrypts on its own; the production server cannot decrypt
-- Forged backups are rejected at restore; a restore never overwrites a database
-- Signed overwrite of an archived file and symlinks in the inbox are rejected, with an alert
-- The storage key cannot download or open a shell; `backup_ro` cannot delete data
-- Storage server unreachable: alert, local backup kept, missed nights sent once it is back
-- Database down, full disk, overlapping run, table locked by a migration: alert, no partial file
-- Invalid configuration (missing healthcheck, non-numeric retention) is refused
-- Local rotation leaves other databases' files alone; with no new backups for 40 days, the
-  storage server keeps the 7 newest and alerts
